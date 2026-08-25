@@ -1,0 +1,13 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.gstack/
+docs/superpowers
+.env
+
+# POC workspaces: local clones standing in for two machines.
+# The scripts are tracked; the generated repos are not.
+poc-workspaces/origin.git/
+poc-workspaces/clientA/
+poc-workspaces/clientB/
+poc-workspaces/.wire/

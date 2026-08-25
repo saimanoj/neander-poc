@@ -1,0 +1,19 @@
+{
+  "name": "neander",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -n server,client,daemon -c cyan,magenta,yellow --kill-others-on-fail \"pnpm dev:server\" \"pnpm dev:client\" \"pnpm dev:daemon\"",
+    "dev:server": "pnpm --filter @neander/server dev",
+    "dev:client": "pnpm --filter @neander/client dev",
+    "dev:daemon": "tsx packages/daemon/src/index.ts ./poc-workspaces/clientA/worktree demo",
+    "typecheck": "tsc -b packages/shared packages/server packages/client packages/daemon",
+    "daemon": "tsx packages/daemon/src/index.ts",
+    "dev:pair": "concurrently -n dA,dB -c cyan,magenta \"DAEMON_ID=dA pnpm daemon ./poc-workspaces/clientA/worktree demo\" \"DAEMON_ID=dB pnpm daemon ./poc-workspaces/clientB/worktree demo\""
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
