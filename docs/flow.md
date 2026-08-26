@@ -15,10 +15,10 @@ discussion and are not covered here. For failure analysis in depth see
 | **Client Manager (CM)** | Central service | Authoritative map of conversation → Connection Server. Routes every connecting client. |
 | **Connection Server** | Central fleet | Holds sockets for a group. Assigns sequence numbers, writes to DB, fans out. |
 | **DB** | Central | Durable conversation log and placement state. |
-| **Client** | User's machine | A participant's application connection. |
-| **Daemon** | User's machine | Per-client process. Executes turns for the master; receives stream for subscribers. |
-| **FS** | User's machine | Per-client filesystem state. |
-| **Sandbox** | **Master's machine** | Where execution actually happens. One per group. |
+| **Client** | User's machine | A participant's connection. Any client may own a conversation. |
+| **Daemon** | **Owner's machine** | **One per conversation.** Executes turns, holds the worktree, drives the sandbox. |
+| **FS** | Owner's machine | The conversation's single worktree. |
+| **Sandbox** | Owner's machine | Where execution happens. One per conversation. |
 
 ---
 
@@ -29,41 +29,48 @@ the server holding them.
 
 ![Architecture](images/architecture.png)
 
-Two roles, and the asymmetry is physical, not a permission setting:
+### One daemon per conversation
 
-- **Client** — one per group (A on the left, D on the right). Holds the
-  authoritative FS and hosts the Sandbox. This is the master.
-- **Subscriber** — everyone else. Receives the FS and I/O streams. Has a local
-  daemon and FS, but is not the source for this conversation.
+There is **one daemon per conversation, not one per client.** It is owned by a
+client, and ownership can shift by handover.
 
-**All sockets for a group live on one Connection Server.** This is deliberate:
-it makes sequence assignment a single in-memory writer, and it means the group
-fails and recovers as a unit.
-
-### Roles are per conversation, not per machine
-
-Every client has a Daemon and an FS. That is not because subscribers need
-writable trees — it is because **every client is potentially the master of its
-own conversation.** The boxes are identical; the role differs per conversation.
-
-| A client is… | Its daemon | Its FS for that conversation |
+| Participant | Holds | Sources |
 |---|---|---|
-| **Client** (master) of a conversation | Executes turns, drives its Sandbox | **Writes freely** — this is its worktree |
-| **Subscriber** to someone else's | Receives the streams | **Replicated copy** of the master's tree |
+| **Owner** (A, D) | Daemon, FS, Sandbox — on their machine | `fs` and `io` for the group |
+| **Subscriber** (B, C, E, F) | **Nothing** | Nothing — receives and renders |
 
-> **Constraint:** a client's FS is **per conversation**, not one tree per machine.
-> A single shared tree would collide — an incoming FS stream would overwrite the
-> client's own work in a conversation where it is master. Real files, a writable
-> daemon, and an inbound replication stream is precisely where a data-loss bug
-> would live.
+Subscribers have no daemon, no FS, and no sandbox for this conversation. File
+contents and diffs are rendered **on the owner's machine** and arrive as text —
+nothing lands on a subscriber's disk. The `fs` stream is therefore a
+**projection**, not replication: there is no second copy to diverge.
+
+### Owner and daemon are separate connections
+
+The boxed region around `Client A` is a **host boundary**, not one participant.
+Inside it, two things connect to the server independently:
+
+- **The client** — the participant, the UI, the one that can hold ownership.
+- **The daemon** — a distinct participant that executes turns.
+
+They are separate sockets on the same machine. That separation is load-bearing:
+a daemon can be running with no client attached, and a client can be attached
+with no daemon — which is what makes "no daemon, nothing can execute" a
+detectable state rather than a silent hang.
+
+The host boundary is what makes the failure modes legible: **daemon, FS, and
+Sandbox share a machine, so they fail together** (§8.3). Subscribers do not.
+
+**All sockets for a group live on one Connection Server.** This makes sequence
+assignment a single in-memory writer, and means the group fails and recovers as
+a unit.
 
 ### Three streams, one server
 
 | Stream | Line style | Source | Relayed | Persisted |
 |---|---|---|---|---|
 | `conv` | solid | any participant | yes | **yes — DB** |
-| `fs` | dotted | the Client's FS only | yes | no |
-| `sandbox` I/O | dashed | the Client's Sandbox | yes | no |
+| `fs` | dotted | **the daemon** — the only source | yes | no |
+| `sandbox` I/O | dashed | **the daemon**, from its sandbox | yes | no |
 
 **Everything transits the Connection Server. There are no client-to-client
 connections.** Reasons, in order:
@@ -124,18 +131,17 @@ server's ordering rather than their own local guess.
 
 ## 5. FS flow
 
-**Step 9 — The Client's FS is the source of truth.** Only A's filesystem is
-authoritative for the left group.
+**Step 9 — The owner's FS is the only filesystem in the conversation.** There is
+one tree, on the owner's machine.
 
-**Step 10 — FS state streams up to the Connection Server**, once. The server fans
-it out to every Subscriber daemon, which applies it to that conversation's local
-tree.
+**Step 10 — The daemon streams file state up to the Connection Server**, once.
+The server fans it out to every Subscriber, which **renders** it. Diffs and file
+contents are computed on the owner's machine and travel as text — nothing lands
+on a subscriber's disk.
 
-**Subscriber FSs hold real files, not a render cache.** The FS stream is
-therefore **replication, not projection**, and that raises the stakes on every
-failure below: a subscriber that falls behind does not have a stale *view*, it
-has stale *files on disk*. Its daemon can read a file at a version the master no
-longer has, and reason about a tree that does not exist.
+This is a **projection, not replication.** Subscribers hold no copy, so there is
+no second tree to diverge and no resync to design. A subscriber that misses
+updates has a stale *view*, and the fix is to ask again.
 
 **Step 11 — On any break, the stream ends and restarts.** There is no mid-stream
 resume and no gap-filling. The first frame of a new stream is a **full
@@ -143,22 +149,9 @@ projection**, never a delta — a delta would require knowing what the subscribe
 held before the break, which is exactly the coupling that ending the stream
 severs.
 
-### Divergence detection
-
-Because the copies are real, they can silently disagree. Detection uses **content
-fingerprints** — a hash per path, comparing content identity rather than status
-flags. (Status letters cannot see content move: a file edited twice reports as
-modified throughout.) The same mechanism already guards queued-turn staleness.
-
-Resync then has two forms:
-
-| Form | When | Cost |
-|---|---|---|
-| **Incremental** | A few paths mismatch | Send only those paths |
-| **Full** | Too far behind, or fingerprints unavailable | Treat as a fresh join — full projection |
-
-Subscriber trees are **not written by their own daemon** while subscribed; only
-the master's tree is authoritative for that conversation (§2).
+Until that first frame arrives, subscriber file views render as **unknown**, not
+last-known. A stale projection presented as current is worse than an empty one:
+people make decisions on it.
 
 ---
 
@@ -168,17 +161,17 @@ the master's tree is authoritative for that conversation (§2).
 Sandbox and one authoritative FS, so two concurrent turns would interleave edits
 from independent reasoning into one filesystem.
 
-**Step 13 — Tool invocations are a local loop.** The master's Daemon drives its
-own Sandbox **directly, on the same machine** — no network hop. A same-machine
+**Step 13 — Tool invocations are a local loop.** The daemon drives its own
+Sandbox **directly, on the same machine** — no network hop. A same-machine
 operation should not take a round trip to central infrastructure.
 
 **Step 14 — Output relays outward.** The Sandbox's output goes up to the
-Connection Server once, and fans out to the whole group — including back to the
-master's own client, since the Sandbox is a separate process from the UI even on
-one host. This is the abandonable channel: interesting while running,
-near-worthless after, never replayed, never persisted.
+Connection Server once, and fans out to the whole group — **including back to the
+owner's own client**, which is a separate connection from the daemon (§2). This
+is the abandonable channel: interesting while running, near-worthless after,
+never replayed, never persisted.
 
-So I/O is **bidirectional at the master's machine, one-directional for the
+So I/O is **bidirectional at the owner's machine, one-directional for the
 group**:
 
 ```
@@ -188,14 +181,15 @@ Connection Server ─── output ───►  A, B, C            (N out)
 ```
 
 Subscribers do not drive the Sandbox. They observe it. Any subscriber-originated
-*request* travels the `conv` channel to the master's daemon, where access levels
-are enforced — it never reaches the Sandbox directly.
+*request* travels the `conv` channel to the daemon, where access levels are
+enforced — it never reaches the Sandbox directly.
 
-**Step 15 — FS changes propagate** to Subscribers via the FS stream (§5).
+**Step 15 — File changes are re-projected** to Subscribers via the `fs` stream
+(§5).
 
-> **Consequence of the Sandbox being on the master's machine:** the Sandbox and
-> the Client share a host. **Sandbox failure and master failure are the same
-> event.** They are not separate failure modes.
+> **Consequence of the host boundary:** the daemon, its FS, and its Sandbox are
+> all on the owner's machine. **They are one failure domain, not three.** Sandbox
+> failure, daemon failure, and owner-machine failure are the same event.
 
 ---
 
@@ -278,24 +272,19 @@ The cheap case.
 2. On return: reconnect via CM, replay from cursor, re-establish the FS stream
    with a fresh full projection.
 
-### 8.5 FS stream breaks without the Client disconnecting
+### 8.5 FS stream breaks without the owner disconnecting
 
-The quietest failure in the system, and — because subscriber trees hold **real
-files** (§5) — one of the more serious.
+The quietest failure in the system: everything else looks healthy — the
+conversation flows, the owner works, sockets are up — but subscribers stop
+receiving file updates.
 
-1. Subscribers stop receiving updates while everything else looks healthy: the
-   conversation flows, the master works, sockets are up.
-2. Their tree is now behind the source. **Nothing about stale files announces
-   itself.** A subscriber's daemon can read a version the master no longer has.
-3. Detection is by **content fingerprint comparison** (§5), not by trusting
-   stream liveness.
-4. Recovery is incremental resync if a few paths differ, full projection if too
-   far behind.
-5. Until the new stream's first frame lands, subscriber file state renders as
-   **unknown**, never as last-known.
+**Nothing about a stale view announces itself.** A diff from before the break
+renders identically to a current one.
 
-This is the difference between a stale rendering and a stale working tree. The
-first is a display bug; the second is a tree that does not exist anywhere.
+Because subscribers hold no copy (§5), recovery is cheap: end the stream, open a
+new one, receive a full projection. The requirement is not resync but
+**honesty** — file views must render as unknown until that first frame lands,
+rather than continuing to display what they last saw.
 
 ### 8.6 DB unavailable
 
@@ -333,21 +322,16 @@ unreachable or stalled, and still holds live sockets.
 
 | Decision | Consequence |
 |---|---|
-| Subscriber FSs hold **real files** | FS stream is replication, not projection. Divergence is a real failure (§5, §8.5). |
-| **Everything relays** through the Connection Server | No client-to-client connections. Master uploads once (§2). |
-| Tool invocations are a **local loop** | Master's daemon drives its own sandbox directly; only output relays (§6). |
-| Sandbox lives on the **master's machine** | Sandbox failure and master failure are one event (§6, §8.3). |
-| Client role moves by **explicit handover only** | The group freezes when the master drops. The missing arrow in the diagram is intentional (§8.3). |
-| A client's FS is **per conversation** | Prevents an inbound stream overwriting the client's own work (§2). |
+| **One daemon per conversation**, not per client | Subscribers hold no daemon, FS, or sandbox (§2). |
+| Subscribers hold **nothing** | The `fs` stream is a projection, not replication. No second tree, so no divergence (§5). |
+| Client and daemon are **separate connections** on one host | "No daemon attached" is detectable rather than a silent hang (§2). |
+| **Everything relays** through the Connection Server | No client-to-client connections. The daemon sends once (§2). |
+| Tool invocations are a **local loop** | The daemon drives its own sandbox directly; only output relays (§6). |
+| Daemon, FS, and Sandbox share the **owner's machine** | They fail together — one event, not three (§6, §8.3). |
+| Ownership moves by **explicit handover only** | The group freezes when the owner drops. The missing arrow in the diagram is intentional (§8.3). |
 
 ### Open
 
-1. **Can a subscriber's daemon write to a tree it is subscribed to?** The
-   position taken here is no — only the master's tree is authoritative for a
-   conversation. But daemons *can* write to trees where that client is master,
-   so the enforcement boundary is per conversation and needs to be explicit
-   rather than assumed.
-2. **Fingerprint comparison frequency.** Continuous, per turn, or on reconnect
-   only. Determines how long silent divergence (§8.5) can persist.
-3. **Cloud-hosted daemons** — deliberately out of scope for this document. The
-   freeze in §8.3 is the constraint that motivates them.
+1. **Cloud-hosted daemons** — see `cloud.md`. The freeze in §8.3 is the
+   constraint that motivates them, and it largely disappears once the daemon
+   stops sharing a host with a client.
